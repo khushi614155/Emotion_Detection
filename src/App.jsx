@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
+import * as faceapi from '@vladmandic/face-api';
 import {
   Mic,
-  Cpu,
   Lock,
   Activity,
   User,
@@ -93,73 +93,84 @@ const useAudioAnalyzer = () => {
   return audioData;
 };
 
-const useEmotionAI = () => {
+const useEmotionAI = (videoRef) => {
   const [emotions, setEmotions] = useState({
-    happy: 70,
-    sad: 10,
-    angry: 10,
-    stress: 5,
-    calm: 95,
-    confidence: 90,
+    happy: 0,
+    sad: 0,
+    angry: 0,
+    stress: 0,
+    calm: 100,
+    confidence: 0,
     label: "CALM"
   });
 
   useEffect(() => {
-    // Current target emotion that we want to trend towards
-    let targetLabel = "CALM";
-
-    // Change target more frequently (every 5 seconds)
-    const targetInterval = setInterval(() => {
-      const labels = ['HAPPY', 'SAD', 'ANGRY', 'STRESS', 'CALM'];
-      targetLabel = labels[Math.floor(Math.random() * labels.length)];
-    }, 5000);
-
-    const updateInterval = setInterval(() => {
-      setEmotions(prev => {
-        const jitter = () => (Math.random() - 0.5) * 12; // More dynamic jitter
-
-        const moveTowards = (current, target, rate) => {
-          if (current < target) return Math.min(target, current + rate);
-          if (current > target) return Math.max(target, current - rate);
-          return current;
-        };
-
-        const newTargetValues = {
-          HAPPY: targetLabel === 'HAPPY' ? 85 : 15,
-          SAD: targetLabel === 'SAD' ? 85 : 10,
-          ANGRY: targetLabel === 'ANGRY' ? 85 : 5,
-          STRESS: targetLabel === 'STRESS' ? 85 : 20,
-          CALM: targetLabel === 'CALM' ? 95 : 25
-        };
-
-        const next = {
-          happy: moveTowards(prev.happy, newTargetValues.HAPPY, 12) + jitter() * 0.5,
-          sad: moveTowards(prev.sad, newTargetValues.SAD, 12) + jitter() * 0.5,
-          angry: moveTowards(prev.angry, newTargetValues.ANGRY, 12) + jitter() * 0.5,
-          stress: moveTowards(prev.stress, newTargetValues.STRESS, 12) + jitter() * 0.5,
-          calm: moveTowards(prev.calm, newTargetValues.CALM, 12) + jitter() * 0.5,
-          confidence: Math.max(92, Math.min(99, prev.confidence + (Math.random() - 0.5) * 0.5))
-        };
-
-        // Clamp values
-        Object.keys(next).forEach(key => {
-          next[key] = Math.max(0, Math.min(100, next[key]));
-        });
-
-        // Find dominant
-        const labels = ['HAPPY', 'SAD', 'ANGRY', 'STRESS', 'CALM'];
-        const values = [next.happy, next.sad, next.angry, next.stress, next.calm];
-        next.label = labels[values.indexOf(Math.max(...values))];
-
-        return next;
-      });
-    }, 100); // Much faster updates for real-time feel
-
-    return () => {
-      clearInterval(targetInterval);
-      clearInterval(updateInterval);
+    const loadModels = async () => {
+      try {
+        await faceapi.nets.tinyFaceDetector.loadFromUri('/models');
+        await faceapi.nets.faceExpressionNet.loadFromUri('/models');
+      } catch (err) {
+        console.error("Error loading face-api models", err);
+      }
     };
+    loadModels();
   }, []);
+
+  useEffect(() => {
+    let interval;
+    if (videoRef && videoRef.current) {
+      interval = setInterval(async () => {
+        if (videoRef.current.readyState === 4) {
+          const detections = await faceapi.detectSingleFace(
+            videoRef.current,
+            new faceapi.TinyFaceDetectorOptions()
+          ).withFaceExpressions();
+
+          if (detections) {
+            const exp = detections.expressions;
+            // Map face-api expressions to our custom labels
+            const next = {
+              happy: exp.happy * 100,
+              sad: exp.sad * 100,
+              angry: exp.angry * 100,
+              // Treat fear and disgusted as stress
+              stress: (exp.fear + exp.disgusted) * 100 || 0,
+              calm: exp.neutral * 100,
+              confidence: detections.detection.score * 100
+            };
+
+            // Clamp values
+            Object.keys(next).forEach(key => {
+              if (key !== 'label') {
+                next[key] = Math.max(0, Math.min(100, next[key]));
+                if (isNaN(next[key])) next[key] = 0;
+              }
+            });
+
+            // Find dominant emotion
+            const labelsMap = {
+              happy: 'HAPPY',
+              sad: 'SAD',
+              angry: 'ANGRY',
+              stress: 'STRESS',
+              calm: 'CALM'
+            };
+
+            let maxKey = 'calm';
+            let maxVal = next.calm;
+            ['happy', 'sad', 'angry', 'stress', 'calm'].forEach(key => {
+              if (next[key] > maxVal) { maxVal = next[key]; maxKey = key; }
+            });
+            next.label = labelsMap[maxKey];
+
+            setEmotions(next);
+          }
+        }
+      }, 500); // 2 FPS detection rate
+    }
+
+    return () => clearInterval(interval);
+  }, [videoRef]);
 
   return emotions;
 };
@@ -253,7 +264,7 @@ const App = () => {
   const [isListening, setIsListening] = useState(false);
   useCamera(videoRef);
   const audioData = useAudioAnalyzer();
-  const emotions = useEmotionAI();
+  const emotions = useEmotionAI(videoRef);
 
   const handleVoiceCommand = () => {
     setIsListening(true);
@@ -391,18 +402,6 @@ const App = () => {
             </div>
           </section>
 
-          <section className="widget gpu-info">
-            <div className="widget-header">GPU ACCELERATION</div>
-            <div className="gpu-content">
-              <div className="gpu-icon-anim">
-                <Cpu size={32} />
-              </div>
-              <div className="gpu-details">
-                <div className="title">NVIDIA JETSON NANO:</div>
-                <div className="status">REAL-TIME PROCESSING ACTIVE</div>
-              </div>
-            </div>
-          </section>
         </div>
 
         {/* Bottom Row: Trends and Privacy */}
